@@ -2,11 +2,15 @@ package pqc_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"net"
 	"testing"
 	"time"
 
 	"coredns-pqc/client"
+	ecdsadns "coredns-pqc/ecdsa"
 	pqcplugin "coredns-pqc/plugin/pqc"
 	"coredns-pqc/pqc"
 	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
@@ -23,6 +27,11 @@ func startServer(t *testing.T) (string, *dns.DNSKEY) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return startHandler(t, handler), pqc.DNSKEY("pqc.test.", public)
+}
+
+func startHandler(t *testing.T, handler *pqcplugin.Handler) string {
+	t.Helper()
 	tcp, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +67,7 @@ func startServer(t *testing.T) (string, *dns.DNSKEY) {
 			t.Fatal("DNS server did not start")
 		}
 	}
-	return tcp.Addr().String(), pqc.DNSKEY("pqc.test.", public)
+	return tcp.Addr().String()
 }
 
 func TestUDPBudgetAndUnsignedAnswers(t *testing.T) {
@@ -171,5 +180,56 @@ func TestLargeSignedAnswersRetryFromUDPToTCP(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestECDSASignedAnswersFitUDPAndVerify(t *testing.T) {
+	private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := pqcplugin.NewECDSA("pqc.test.", private, 1232)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if handler.Name() != "ecdsa" {
+		t.Fatal("incorrect ECDSA plugin name")
+	}
+	server := startHandler(t, handler)
+	key := ecdsadns.DNSKEY("pqc.test.", private)
+	for _, budget := range []uint16{512, 1232, 4096} {
+		for _, kind := range []uint16{dns.TypeA, dns.TypeDNSKEY, dns.TypeNS, dns.TypeSOA} {
+			name := "pqc.test."
+			if kind == dns.TypeA {
+				name = "www.pqc.test."
+			}
+			q := new(dns.Msg)
+			q.SetQuestion(name, kind)
+			q.SetEdns0(budget, true)
+			r, err := client.Exchange(context.Background(), server, q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.UsedTCP || r.WireBytes > 512 || !r.Message.Authoritative || r.Message.AuthenticatedData {
+				t.Fatalf("expected complete small authoritative UDP answer: %+v", r)
+			}
+			rrset, sig, err := client.RRSet(r.Message, name, kind)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := ecdsadns.Verify(key, sig, rrset, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func TestECDSAHandlerRejectsWrongCurve(t *testing.T) {
+	private, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pqcplugin.NewECDSA("pqc.test.", private, 1232); err == nil {
+		t.Fatal("wrong curve accepted")
 	}
 }

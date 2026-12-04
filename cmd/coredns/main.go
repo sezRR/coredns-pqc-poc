@@ -12,6 +12,6 @@ import (
 func main() {
 	// This is a lean custom CoreDNS distribution, not a fork. Only imported
 	// plugins are available; keep middleware before the authoritative plugin.
-	dnsserver.Directives = []string{"bind", "errors", "log", "pqc"}
+	dnsserver.Directives = []string{"bind", "errors", "log", "pqc", "ecdsa"}
 	coremain.Run()
 }

@@ -52,27 +52,34 @@ func Ensure(privateDir, publicDir, zone string) (*dns.DNSKEY, error) {
 		return nil, err
 	}
 	key := pqc.DNSKEY(zone, private.Public().(*mldsa44.PublicKey))
+	if err := ensurePublic(publicDir, key); err != nil {
+		return nil, err
+	}
+	return key, nil
+}
+
+func ensurePublic(publicDir string, key *dns.DNSKEY) error {
 	ds := key.ToDS(dns.SHA256)
 	if ds == nil {
-		return nil, errors.New("cannot derive DS trust anchor")
+		return errors.New("cannot derive DS trust anchor")
 	}
 	for name, content := range map[string]string{"trust-anchor.ds": ds.String() + "\n", "dnskey.zone": key.String() + "\n"} {
 		path := filepath.Join(publicDir, name)
 		existing, err := os.ReadFile(path)
 		if err == nil {
 			if string(existing) != content {
-				return nil, fmt.Errorf("%s differs from the signing key; refusing to overwrite trust material", path)
+				return fmt.Errorf("%s differs from the signing key; refusing to overwrite trust material", path)
 			}
 			continue
 		}
 		if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
+			return err
 		}
 		if err := writeNew(path, []byte(content), 0644); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return key, nil
+	return nil
 }
 
 func writeNew(path string, data []byte, mode os.FileMode) error {

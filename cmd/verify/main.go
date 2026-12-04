@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"flag"
 	"fmt"
 	"log"
@@ -10,8 +11,8 @@ import (
 	"time"
 
 	"coredns-pqc/client"
+	"coredns-pqc/internal/dnssec"
 	"coredns-pqc/pqc"
-	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
 	"github.com/miekg/dns"
 )
 
@@ -95,7 +96,7 @@ func run(ctx context.Context, server, anchorPath, name, typeName string, udpSize
 	var trusted *dns.DNSKEY
 	for _, rr := range keySet {
 		key := rr.(*dns.DNSKEY)
-		if pqc.MatchDS(key, anchor) == nil {
+		if dnssec.MatchDS(key, anchor) == nil {
 			trusted = key
 			break
 		}
@@ -103,7 +104,7 @@ func run(ctx context.Context, server, anchorPath, name, typeName string, udpSize
 	if trusted == nil {
 		return fmt.Errorf("no DNSKEY matches the pinned DS trust anchor")
 	}
-	if err := pqc.Verify(trusted, keySig, keySet, time.Now()); err != nil {
+	if err := dnssec.Verify(trusted, keySig, keySet, time.Now()); err != nil {
 		return fmt.Errorf("DNSKEY RRset verification: %w", err)
 	}
 	fmt.Printf("DNSKEY verified against local SHA-256 DS: algorithm=%d key-tag=%d\n", trusted.Algorithm, trusted.KeyTag())
@@ -115,15 +116,21 @@ func run(ctx context.Context, server, anchorPath, name, typeName string, udpSize
 	if err != nil {
 		return err
 	}
-	if err := pqc.Verify(trusted, sig, rrset, time.Now()); err != nil {
+	if err := dnssec.Verify(trusted, sig, rrset, time.Now()); err != nil {
 		return fmt.Errorf("answer verification: %w", err)
 	}
-	fmt.Printf("VALID: %s %s, ML-DSA-44 (%d-byte key, %d-byte signature)\n", name, typeName, mldsa44.PublicKeySize, mldsa44.SignatureSize)
+	public, _ := base64.StdEncoding.DecodeString(trusted.PublicKey)
+	signature, _ := base64.StdEncoding.DecodeString(sig.Signature)
+	algorithm := dns.AlgorithmToString[trusted.Algorithm]
+	if trusted.Algorithm == pqc.Algorithm {
+		algorithm = "ML-DSA-44" // miekg/dns does not yet name algorithm 18.
+	}
+	fmt.Printf("VALID: %s %s, %s (%d-byte key, %d-byte signature)\n", name, typeName, algorithm, len(public), len(signature))
 	if tamper {
 		// Change signed metadata, which works for every supported RR type.
 		changed := dns.Copy(sig).(*dns.RRSIG)
 		changed.OrigTtl++
-		if err := pqc.Verify(trusted, changed, rrset, time.Now()); err == nil {
+		if err := dnssec.Verify(trusted, changed, rrset, time.Now()); err == nil {
 			return fmt.Errorf("tampering was incorrectly accepted")
 		}
 		fmt.Println("PASS: tampered signed data rejected")

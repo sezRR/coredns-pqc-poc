@@ -1,8 +1,13 @@
-# CoreDNS + ML-DSA-44 DNSSEC lab
+# CoreDNS DNSSEC lab: ML-DSA-44 and ECDSA
 
 A Go demo for OrbStack / Docker Compose: a custom CoreDNS plugin signs real
 DNSKEY and data RRsets with Cloudflare CIRCL's **ML-DSA-44** implementation,
 and a custom verifier authenticates them against a locally provisioned DS.
+An isolated **ECDSA P-256/SHA-256** environment provides a classical baseline,
+using the same zone, online signing, TTLs, and UDP cap.
+
+See the [system design and architecture](docs/architecture.svg) for deployment,
+key provisioning, verification, and benchmark flows.
 
 **A lab, not a production authoritative server.** This uses IANA-assigned
 algorithm **18 (`MLDSA44`)**, following the wire format in
@@ -51,6 +56,40 @@ DNS_PORT=5300 make demo
 `make down` stops this project but preserves its key and trust-anchor volumes.
 Do not delete just one volume: the private key and public anchor must match.
 Keygen refuses to silently overwrite mismatched trust material.
+
+### ECDSA baseline environment
+
+```sh
+make demo-ecdsa
+```
+
+This starts `keygen-ecdsa`, `coredns-ecdsa`, and `verifier-ecdsa` under the
+`ecdsa` Compose profile. It uses algorithm **13 (`ECDSAP256SHA256`)**, dedicated
+private-key/trust-anchor volumes, and localhost UDP/TCP port **1054**. Both
+environments can run together; override `ECDSA_DNS_PORT` if needed.
+
+```sh
+dig @127.0.0.1 -p 1054 www.pqc.test A +dnssec +bufsize=1232
+docker compose --profile ecdsa run --rm verifier-ecdsa
+```
+
+Its 64-byte public key and 64-byte signatures let both signed A and DNSKEY
+answers fit over UDP, even with a 512-byte budget. The verifier authenticates
+the DNSKEY against the local SHA-256 DS, checks signature times, verifies both
+RRsets, and rejects tampering, just as in the PQC environment. ECDSA is not
+post-quantum secure. This baseline uses the lab's shared authoritative handler,
+not CoreDNS's production `dnssec` plugin or a pre-signed zone.
+
+For native ECDSA mode, with port 1054 free:
+
+```sh
+make keys-ecdsa
+go run ./cmd/coredns -conf Corefile.ecdsa.local
+# In another terminal:
+make verify-ecdsa
+```
+
+Native ECDSA keys live in `keys/native-ecdsa/`, separate from all other keys.
 
 ### Upgrade an existing algorithm-253 demo
 
@@ -194,6 +233,34 @@ make test    # full suite with the race detector
 make vet
 ```
 
+### Benchmarks with simulated network latency
+
+```sh
+make bench          # native Go; 1 second per case, 3 repetitions, GOMAXPROCS=1
+make bench-docker   # same suite in OrbStack's Linux/arm64 VM
+make bench BENCH_TIME=100ms BENCH_COUNT=1  # quick smoke run
+```
+
+`benchmarks/` compares both algorithms at **0, 5, 20, and 50 ms RTT** using live
+UDP/TCP sockets on ephemeral loopback ports. Each DNS exchange adds one RTT;
+the first read on each fresh TCP connection adds one synthetic handshake RTT.
+Thus UDP-only answers cost one modeled RTT, while UDP → TCP retry costs three.
+These are controlled application-level delays, not kernel network emulation.
+The suite does not require running Compose DNS services, modify their network,
+or use their provisioned keys; it creates isolated servers and temporary keys.
+
+Scenarios cover unsigned A (control), signed A with an already authenticated
+key, DNSKEY authentication, and a cold DNSKEY + A validation. All signed answers
+are actually verified. Separate crypto benchmarks measure DNSSEC Sign/Verify
+APIs, including canonicalization and encoding, without network latency.
+`ns/op` is sequential wall time, not parallel server throughput. Custom metrics
+report actual received DNS payload bytes (including TC replies), DNS exchanges,
+TCP fallbacks, and modeled RTT counts. Bytes exclude queries, TCP framing, and
+IP/transport headers. `B/op` is Go allocation data, not network bytes.
+
+See [the benchmark report](benchmarks/REPORT.md) and
+[`benchmarks/results/`](benchmarks/results/) for measured results and commands.
+
 Tests exercise the two public boundaries: DNSSEC signing/verification and live
 DNS transport. They cover wire round trips, tampering, substituted keys,
 signature validity and metadata, canonicalization checked independently against
@@ -201,6 +268,8 @@ miekg/dns, UDP budgets, DO behavior, and complete signed answers after TCP retry
 
 - `plugin/pqc/`: custom authoritative plugin and Corefile setup.
 - `pqc/`: algorithm-18 DNSKEY/RRSIG encoding, signing, verification, DS matching.
+- `ecdsa/`: algorithm-13 DNSSEC using Go P-256 and miekg/dns.
+- `benchmarks/`: crypto and live transport benchmarks with controlled latency.
 - `client/`: explicit UDP-first/TCP-fallback client and signed-RRset extraction.
 - `cmd/coredns/`, `cmd/keygen/`, `cmd/verify/`: runnable Go tools.
 - `compose.yaml`, `Dockerfile`, `Corefile`: OrbStack-compatible container demo.

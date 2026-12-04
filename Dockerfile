@@ -7,6 +7,9 @@ RUN CGO_ENABLED=0 go build -trimpath -o /out/coredns ./cmd/coredns
 RUN CGO_ENABLED=0 go build -trimpath -o /out/keygen ./cmd/keygen
 RUN CGO_ENABLED=0 go build -trimpath -o /out/verify ./cmd/verify
 
+FROM build AS benchmarks
+ENTRYPOINT ["go", "test", "./benchmarks", "-run=^$", "-bench=.", "-benchmem"]
+
 FROM scratch
 COPY --from=build /out/ /usr/local/bin/
 COPY Corefile /Corefile

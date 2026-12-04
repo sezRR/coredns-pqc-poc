@@ -3,10 +3,13 @@ package pqc
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"errors"
 	"net"
 	"time"
 
+	ecdsadns "coredns-pqc/ecdsa"
 	"coredns-pqc/pqc"
 	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
 	"github.com/miekg/dns"
@@ -14,7 +17,8 @@ import (
 
 type Handler struct {
 	zone    string
-	private *mldsa44.PrivateKey
+	name    string
+	sign    func([]dns.RR, time.Time) (*dns.RRSIG, error)
 	key     *dns.DNSKEY
 	maxUDP  uint16
 	records map[string]map[uint16][]dns.RR
@@ -23,12 +27,36 @@ type Handler struct {
 // New creates the demo's fixed, positive-answer zone. Unsupported names/types
 // are refused: this plugin does not claim to provide NSEC denial proofs.
 func New(zone string, private *mldsa44.PrivateKey, maxUDP uint16) (*Handler, error) {
-	zone = dns.CanonicalName(dns.Fqdn(zone))
-	if _, ok := dns.IsDomainName(zone); !ok || zone == "." || private == nil || maxUDP < 512 || maxUDP > 1232 {
-		return nil, errors.New("valid non-root zone, private key, and max_udp in 512..1232 required")
+	if private == nil {
+		return nil, errors.New("private key required")
 	}
 	key := pqc.DNSKEY(zone, private.Public().(*mldsa44.PublicKey))
-	h := &Handler{zone: zone, private: private, key: key, maxUDP: maxUDP, records: make(map[string]map[uint16][]dns.RR)}
+	return newHandler("pqc", zone, key, maxUDP, func(rrset []dns.RR, now time.Time) (*dns.RRSIG, error) {
+		return pqc.Sign(private, key, rrset, now)
+	})
+}
+
+// NewECDSA uses the same zone, online signing, and UDP cap as the PQC handler.
+func NewECDSA(zone string, private *ecdsa.PrivateKey, maxUDP uint16) (*Handler, error) {
+	if private == nil || private.Curve != elliptic.P256() {
+		return nil, errors.New("P-256 private key required")
+	}
+	key := ecdsadns.DNSKEY(zone, private)
+	// Check the curve and key before accepting requests.
+	if _, err := ecdsadns.Sign(private, key, []dns.RR{key}, time.Now()); err != nil {
+		return nil, err
+	}
+	return newHandler("ecdsa", zone, key, maxUDP, func(rrset []dns.RR, now time.Time) (*dns.RRSIG, error) {
+		return ecdsadns.Sign(private, key, rrset, now)
+	})
+}
+
+func newHandler(name, zone string, key *dns.DNSKEY, maxUDP uint16, sign func([]dns.RR, time.Time) (*dns.RRSIG, error)) (*Handler, error) {
+	zone = dns.CanonicalName(dns.Fqdn(zone))
+	if _, ok := dns.IsDomainName(zone); !ok || zone == "." || maxUDP < 512 || maxUDP > 1232 {
+		return nil, errors.New("valid non-root zone, private key, and max_udp in 512..1232 required")
+	}
+	h := &Handler{zone: zone, name: name, sign: sign, key: key, maxUDP: maxUDP, records: make(map[string]map[uint16][]dns.RR)}
 	add := func(rr dns.RR) {
 		name, kind := rr.Header().Name, rr.Header().Rrtype
 		if h.records[name] == nil {
@@ -48,7 +76,7 @@ func New(zone string, private *mldsa44.PrivateKey, maxUDP uint16) (*Handler, err
 	return h, nil
 }
 
-func (h *Handler) Name() string { return "pqc" }
+func (h *Handler) Name() string { return h.name }
 
 func (h *Handler) ServeDNS(_ context.Context, w dns.ResponseWriter, request *dns.Msg) (int, error) {
 	response := new(dns.Msg)
@@ -77,7 +105,7 @@ func (h *Handler) ServeDNS(_ context.Context, w dns.ResponseWriter, request *dns
 			response.Answer = append(response.Answer, dns.Copy(rr))
 		}
 		if opt != nil && opt.Do() {
-			sig, err := pqc.Sign(h.private, h.key, rrset, time.Now())
+			sig, err := h.sign(rrset, time.Now())
 			if err != nil {
 				return dns.RcodeServerFailure, err
 			}
